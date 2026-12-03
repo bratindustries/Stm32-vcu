@@ -79,6 +79,7 @@
 #include "inverters/rearoutlanderinverter.h"
 #include "iomatrix.h"
 #include "isa_shunt.h"
+#include "m3hvcshunt.h"
 #include "linbus.h"
 #include "my_math.h"
 #include "notused.h"
@@ -444,6 +445,7 @@ static void Ms200Task(void) {
   */
   if (opmode == MOD_CHARGE && !chargeModeDC) {
     if (Param::GetInt(Param::udc) >= Param::GetInt(Param::Voltspnt) &&
+        (Param::GetInt(Param::ShuntType) != ShuntTeslaHVC || M3HvcShunt::CurrentFresh()) &&
         Param::GetInt(Param::idc) <= Param::GetInt(Param::IdcTerm)) {
       RunACChg = false;
       ChgLck = true;
@@ -640,6 +642,8 @@ static void CheckIsaSocReset(void) {
 static void Ms100Task(void) {
   DigIo::led_out.Toggle();
   iwdg_reset();
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    M3HvcShunt::Tick100Ms();
   utils::MeasurementWatchdogTask100Ms();
   float cpuLoad = scheduler->GetCpuLoad() / 10.0f;
   Param::SetFloat(Param::cpuload, cpuLoad);
@@ -648,7 +652,7 @@ static void Ms100Task(void) {
   utils::SelectDirection(selectedVehicle, selectedShifter);
   CheckIsaSocReset();
 
-  if (Param::GetInt(Param::ShuntType) != 0) // Do not do any SOC calcs
+  if (Param::GetInt(Param::ShuntType) != 0 && Param::GetInt(Param::ShuntType) != ShuntTeslaHVC)
   {
     utils::CalcSOC();
   }
@@ -972,7 +976,9 @@ static void Ms10Task(void) {
   stt |= Param::GetInt(Param::pot) <= Param::GetInt(Param::potmin)
              ? STAT_NONE
              : STAT_POTPRESSED;
-  stt |= udc >= Param::GetFloat(Param::udcsw) ? STAT_NONE : STAT_UDCBELOWUDCSW;
+  const bool hvcReady = Param::GetInt(Param::ShuntType) != ShuntTeslaHVC ||
+                        (M3HvcShunt::Fresh() && Param::GetFloat(Param::udcsw) > 0);
+  stt |= hvcReady && udc >= Param::GetFloat(Param::udcsw) ? STAT_NONE : STAT_UDCBELOWUDCSW;
   stt |= udc < Param::GetFloat(Param::udclim) ? STAT_NONE : STAT_UDCLIM;
   Param::SetInt(Param::status, stt);
 
@@ -1077,6 +1083,8 @@ static void Ms10Task(void) {
     IOMatrix::GetPin(IOMatrix::NEGCONTACTOR)->Set();
     // Qualify voltage only on ticks after the precharge relay is commanded on.
     const bool prechargeSettling = rlyDly != 0;
+    if (prechargeSettling && Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+      M3HvcShunt::ResetVoltage();
     if (prechargeSettling)
       --rlyDly;
     if (rlyDly == 0)
@@ -1588,6 +1596,8 @@ static void SetCanFilters() {
     SBOX::RegisterCanMessages(shunt_can); // select bmw sbox
   if (Param::GetInt(Param::ShuntType) == 3)
     VWBOX::RegisterCanMessages(shunt_can); // select vw sbox
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    M3HvcShunt::RegisterCanMessages(shunt_can);
 
   canInterface[1]->RegisterUserMessage(0x601); // CanSDO
   canInterface[0]->RegisterUserMessage(0x601); // CanSDO
@@ -1623,9 +1633,12 @@ void Param::Change(Param::PARAM_NUM paramNum) {
   case Param::GearLvr:
     UpdateShifter();
     break;
+  case Param::ShuntType:
+  case Param::ShuntCan:
+    M3HvcShunt::Reset();
+    // fall through
   case Param::InverterCan:
   case Param::VehicleCan:
-  case Param::ShuntCan:
   case Param::LimCan:
   case Param::ChargerCan:
   case Param::CompressorCan:
@@ -1745,6 +1758,14 @@ static bool CanCallback(
   return false;
 }
 
+template<int Bus>
+static bool CanCallbackOnBus(uint32_t id, uint32_t data[2], uint8_t dlc) {
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC &&
+      Param::GetInt(Param::ShuntCan) == Bus)
+    M3HvcShunt::Receive(id, reinterpret_cast<const uint8_t *>(data), dlc);
+  return CanCallback(id, data, dlc);
+}
+
 static void ConfigureVariantIO() {
   ANA_IN_CONFIGURE(ANA_IN_LIST);
   DIG_IO_CONFIGURE(DIG_IO_LIST);
@@ -1813,7 +1834,8 @@ int main(void) {
   //   FunctionPointerCallback canCb(CanCallback, SetCanFilters);
   Stm32Can c(CAN1, CanHardware::Baud500);
   Stm32Can c2(CAN2, CanHardware::Baud500, true);
-  FunctionPointerCallback cb(CanCallback, SetCanFilters);
+  FunctionPointerCallback cb(CanCallbackOnBus<0>, SetCanFilters);
+  FunctionPointerCallback cb2(CanCallbackOnBus<1>, SetCanFilters);
   Stm32Can *CanMapDev = &c;
   if (Param::GetInt(Param::CanMapCan) == 0) {
     CanMapDev = &c;
@@ -1829,7 +1851,7 @@ int main(void) {
   canInterface[0] = &c;
   canInterface[1] = &c2;
   c.AddCallback(&cb);
-  c2.AddCallback(&cb);
+  c2.AddCallback(&cb2);
   TerminalCommands::SetCanMap(&cm);
   canMap = &cm;
   canSdo = &sdo;

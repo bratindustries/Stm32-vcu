@@ -25,6 +25,7 @@
 #include "hwinit.h"
 #include "iomatrix.h"
 #include "isa_shunt.h"
+#include "m3hvcshunt.h"
 #include "my_math.h"
 #include "throttle.h"
 #include "vag_sbox.h"
@@ -83,18 +84,22 @@ static int GetSelectedUdcSource() {
 
 float GetIdc() { return Param::GetFloat(Param::idc); }
 
-bool IdcAvailable() { return GetSelectedIdcSource() >= 0; }
+bool IdcAvailable() { return Param::GetInt(Param::ShuntType) == ShuntTeslaHVC || GetSelectedIdcSource() >= 0; }
 
 bool IdcFresh() {
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    return M3HvcShunt::CurrentFresh();
   int source = GetSelectedIdcSource();
   return source >= 0 && idcAge[source] < MEASUREMENT_TIMEOUT_TICKS;
 }
 
 float GetUdc() { return Param::GetFloat(Param::udc); }
 
-bool UdcAvailable() { return GetSelectedUdcSource() >= 0; }
+bool UdcAvailable() { return Param::GetInt(Param::ShuntType) == ShuntTeslaHVC || GetSelectedUdcSource() >= 0; }
 
 bool UdcFresh() {
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    return M3HvcShunt::Fresh();
   int source = GetSelectedUdcSource();
   return source >= 0 && udcAge[source] < MEASUREMENT_TIMEOUT_TICKS;
 }
@@ -421,6 +426,8 @@ float ProcessUdc(int motorSpeed) {
       udc = 0; // ensure we reset udc during off state to keep precharge working
       Param::SetFloat(Param::udc, udc);
     }
+  } else if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC) {
+    udc = M3HvcShunt::PublishMeasurements();
   } else if (Param::GetInt(Param::ShuntType) == 1 ||
              Param::GetInt(Param::ShuntType) == 4) // ISA shunt
   {
