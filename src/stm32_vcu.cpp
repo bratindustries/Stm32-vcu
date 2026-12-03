@@ -624,11 +624,8 @@ static void CheckIsaSocReset(void) {
     return;
   }
 
-  // Short pauses can look like charge completion. Keep a minimum dwell.
-  const int minimumQualifySeconds = 60;
-  const int configuredDelaySeconds = Param::GetInt(Param::IsaFullDelay);
-  const int qualifySeconds = MAX(configuredDelaySeconds, minimumQualifySeconds);
-  const uint16_t requiredTicks = static_cast<uint16_t>(qualifySeconds * 10);
+  const uint16_t requiredTicks =
+      (uint16_t)(Param::GetInt(Param::IsaFullDelay) * 10);
   if (isaSocQualifyTicks < requiredTicks)
     ++isaSocQualifyTicks;
   if (isaSocQualifyTicks < requiredTicks)
