@@ -29,6 +29,8 @@
 class NissanPDM : public Chargerhw {
 public:
   void DecodeCAN(int id, uint32_t data[2]);
+  uint32_t AcPlugRemovalCount() const;
+  bool AcPlugConfirmed() const;
   void Task10Ms();
   void Task100Ms();
   bool ControlCharge(bool RunCh, bool ACReq);

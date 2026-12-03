@@ -28,7 +28,15 @@
 #include "utils.h"
 #include "vehicles/NissLeafMng.h"
 
-static bool PPStat = false;
+enum class AcPlugState : uint8_t { Unknown, Plugged, Unplugged, AwaitingStatus };
+
+static volatile AcPlugState acPlugState = AcPlugState::Unknown;
+static volatile uint32_t acPlugRemovalCount = 0;
+static volatile uint32_t acPlugFrameCount = 0;
+static uint32_t lastAcPlugFrameCount = 0;
+static constexpr uint8_t AC_PLUG_STATUS_TIMEOUT_TICKS = 5; // 500 ms
+static uint8_t acPlugStatusAge = AC_PLUG_STATUS_TIMEOUT_TICKS;
+static volatile bool PPStat = false;
 static uint8_t OBCVoltStat = 0;
 static uint8_t PlugStat = 0;
 static uint8_t OBCAvailPwr = 0;
@@ -90,6 +98,8 @@ void NissanPDM::DecodeCAN(int id, uint32_t data[2]) {
   {
     Param::SetInt(Param::CanAct,
                   1); // PDM wants to talk so we need to talk back to it.
+    if (acPlugState == AcPlugState::Unplugged)
+      acPlugState = AcPlugState::AwaitingStatus;
   }
 
   if (id == 0x390) // THIS MSG FROM PDM
@@ -117,7 +127,24 @@ void NissanPDM::DecodeCAN(int id, uint32_t data[2]) {
       PPStat = false; // plug not inserted
 
     Param::SetInt(Param::PlugDet, PPStat);
+
+    // Use a transition from a known plug indication to a zero plug code.
+    // A new 0x679 plug-in message must precede the next plugged indication.
+    if (PPStat && acPlugState != AcPlugState::Unplugged) {
+      acPlugState = AcPlugState::Plugged;
+      ++acPlugFrameCount;
+    } else if (PlugStat == 0 && acPlugState == AcPlugState::Plugged) {
+      acPlugState = AcPlugState::Unplugged;
+      ++acPlugRemovalCount;
+    }
   }
+}
+
+uint32_t NissanPDM::AcPlugRemovalCount() const { return acPlugRemovalCount; }
+
+bool NissanPDM::AcPlugConfirmed() const {
+  return acPlugState == AcPlugState::Plugged && PPStat &&
+         acPlugStatusAge < AC_PLUG_STATUS_TIMEOUT_TICKS;
 }
 
 bool NissanPDM::ControlCharge(bool RunCh,
@@ -189,6 +216,14 @@ void NissanPDM::Task10Ms() {
 }
 
 void NissanPDM::Task100Ms() {
+  const uint32_t plugFrameCount = acPlugFrameCount;
+  if (plugFrameCount != lastAcPlugFrameCount) {
+    lastAcPlugFrameCount = plugFrameCount;
+    acPlugStatusAge = 0;
+  } else if (acPlugStatusAge < AC_PLUG_STATUS_TIMEOUT_TICKS) {
+    ++acPlugStatusAge;
+  }
+
   if (Param::GetInt(Param::Inverter) !=
       InvModes::Leaf_Gen1) // only run 100ms VCM task if leaf inverter not used
   {

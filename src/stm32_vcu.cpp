@@ -118,6 +118,7 @@
 
 #define PRECHARGE_TIMEOUT 5 // 5s
 #define PP_UNPLUG_CONFIRM_TICKS 5 // 5 x 200ms = 1s confirmed unplug
+static constexpr uint8_t LEAF_AC_DROPOUT_TICKS = 10; // 10 x 200 ms = 2 s
 
 // Stored in the STM32 backup domain so an AC completion lock survives a CPU
 // reset or short 12V brownout. Each value includes a signature so unrelated or
@@ -142,6 +143,10 @@ static bool chargeModeDC = false;
 static bool ChgLck = false;
 static bool acSessionActive = false;
 static bool acChargeStateSeen = false;
+static uint8_t acDropoutGraceTicks = 0;
+static bool acDropoutRestartPending = false;
+static uint32_t lastLeafPdmPlugRemovalCount = 0;
+static bool leafPdmRearmPending = false;
 static bool ppUnplugConfirmed = false;
 static uint8_t ppUnplugTicks = 0;
 static PersistentAcSessionState persistentAcSessionState = AC_SESSION_IDLE;
@@ -313,7 +318,7 @@ static void Ms200Task(void) {
   // again.
   if (acSessionActive && opmode == MOD_CHARGE && !chargeModeDC)
     acChargeStateSeen = true;
-  if (acChargeStateSeen && opmode != MOD_CHARGE) {
+  if (acChargeStateSeen && opmode != MOD_CHARGE && acDropoutGraceTicks == 0) {
     RunACChg = false;
     ChgLck = true;
     if (proxPilotConfigured)
@@ -454,6 +459,24 @@ static void Ms200Task(void) {
     }
   }
 
+  const bool useLeafPdmPlugStatus =
+      selectedCharger == &chargerPDM && !proxPilotConfigured;
+  const uint32_t leafPdmPlugRemovalCount = chargerPDM.AcPlugRemovalCount();
+  const bool leafPdmPlugRemoved =
+      useLeafPdmPlugStatus && leafPdmPlugRemovalCount != lastLeafPdmPlugRemovalCount;
+  lastLeafPdmPlugRemovalCount = leafPdmPlugRemovalCount;
+
+  if (!useLeafPdmPlugStatus) {
+    leafPdmRearmPending = false;
+  } else if (leafPdmPlugRemoved) {
+    ChgLck = false;
+    acSessionActive = false;
+    acChargeStateSeen = false;
+    acDropoutGraceTicks = 0;
+    acDropoutRestartPending = false;
+    leafPdmRearmPending = true;
+  }
+
   // A completed AC charge remains inhibited while the cable is connected.
   if (ChgLck)
     RunACChg = false;
@@ -461,13 +484,45 @@ static void Ms200Task(void) {
   // END setting of AC and DC charge permissions
 
   // Check if we want to AC charge via charger
-  bool acChargeRequested =
+  // Replugging can happen while the contactors are still shutting down.
+  const bool leafPdmRearmAllowed =
+      !leafPdmRearmPending ||
+      (!leafPdmPlugRemoved && opmode == MOD_OFF && rlyDly == 0 && RunACChg &&
+       !chargeModeDC && chargerPDM.AcPlugConfirmed() &&
+       selectedBMS->MaxChargeCurrent() != 0);
+  const bool acChargeRequested =
+      leafPdmRearmAllowed &&
       selectedCharger->ControlCharge(RunACChg && !ChgLck, ACrequest);
 
-  // Also latch an AC session that the charger, EVSE, or PP signal ends before
-  // the generic voltage/current termination test catches it. A real unplug
-  // confirms and re-arms the latch separately; it must not bypass the latch.
-  if (acSessionActive && !acChargeRequested && opmode != MOD_RUN) {
+  const bool acDropoutGraceAllowed =
+      targetCharger == ChargeModes::Leaf_PDM && !proxPilotConfigured &&
+      RunACChg && !ChgLck && !chargeModeDC &&
+      (opmode == MOD_CHARGE || opmode == MOD_OFF);
+  const bool acRequestLost =
+      acSessionActive && !acChargeRequested && opmode != MOD_RUN;
+  bool latchAcInterruption = acRequestLost;
+
+  if (acDropoutRestartPending &&
+      (!acDropoutGraceAllowed || selectedBMS->MaxChargeCurrent() == 0)) {
+    // Permission was revoked or another operating mode took over.
+    latchAcInterruption = opmode != MOD_RUN;
+  } else if (acDropoutGraceTicks != 0) {
+    if (acChargeRequested) {
+      acDropoutGraceTicks = 0;
+      acChargeStateSeen = false;
+    } else {
+      latchAcInterruption = --acDropoutGraceTicks == 0;
+    }
+  } else if (acRequestLost && opmode == MOD_CHARGE && acDropoutGraceAllowed) {
+    // Stop charge mode below and allow a brief window for the request to return.
+    acDropoutGraceTicks = LEAF_AC_DROPOUT_TICKS;
+    acDropoutRestartPending = true;
+    latchAcInterruption = false;
+  }
+
+  if (latchAcInterruption) {
+    acDropoutGraceTicks = 0;
+    acDropoutRestartPending = false;
     RunACChg = false;
     ChgLck = true;
     if (proxPilotConfigured)
@@ -475,6 +530,7 @@ static void Ms200Task(void) {
   }
 
   if (!ChgLck && acChargeRequested && (opmode != MOD_RUN)) {
+    leafPdmRearmPending = false;
     acSessionActive = true;
     if (proxPilotConfigured)
       SetPersistentAcSessionState(AC_SESSION_ACTIVE);
@@ -493,6 +549,8 @@ static void Ms200Task(void) {
       ChgLck = false;
       acSessionActive = false;
       acChargeStateSeen = false;
+      acDropoutGraceTicks = 0;
+      acDropoutRestartPending = false;
       SetPersistentAcSessionState(AC_SESSION_IDLE);
     }
 
@@ -566,8 +624,11 @@ static void CheckIsaSocReset(void) {
     return;
   }
 
-  const uint16_t requiredTicks =
-      (uint16_t)(Param::GetInt(Param::IsaFullDelay) * 10);
+  // Short pauses can look like charge completion. Keep a minimum dwell.
+  const int minimumQualifySeconds = 60;
+  const int configuredDelaySeconds = Param::GetInt(Param::IsaFullDelay);
+  const int qualifySeconds = MAX(configuredDelaySeconds, minimumQualifySeconds);
+  const uint16_t requiredTicks = static_cast<uint16_t>(qualifySeconds * 10);
   if (isaSocQualifyTicks < requiredTicks)
     ++isaSocQualifyTicks;
   if (isaSocQualifyTicks < requiredTicks)
@@ -977,7 +1038,11 @@ static void Ms10Task(void) {
         initbyStart = true;
       }
     }
-    if (chargeMode) {
+    // Complete the normal contactor shutdown before restarting after a dropout.
+    if (chargeMode &&
+        (chargeModeDC || !acDropoutRestartPending || rlyDly == 0)) {
+      if (!chargeModeDC)
+        acDropoutRestartPending = false;
       opmode = MOD_PRECHARGE; // proceed to precharge if charge requested.
       rlyDly = PRECHARGE_RELAY_DELAY; // Delay before precharge relay closes
       vehicleStartTime = rtc_get_counter_val();
@@ -1653,7 +1718,6 @@ static bool CanCallback(
     uint32_t id, uint32_t data[2],
     uint8_t dlc) // This is where we go when a defined CAN message is received.
 {
-  dlc = dlc;
   switch (id) {
   case 0x7DF:
     canOBD2.DecodeCAN(id, data);
@@ -1669,7 +1733,10 @@ static bool CanCallback(
       VWBOX::DecodeCAN(id, data);
     selectedInverter->DecodeCAN(id, data);
     selectedVehicle->DecodeCAN(id, data);
-    selectedCharger->DecodeCAN(id, data);
+    const bool validLeafPdmFrame =
+        (id != 0x390 || dlc == 8) && (id != 0x679 || dlc == 1);
+    if (selectedCharger != &chargerPDM || validLeafPdmFrame)
+      selectedCharger->DecodeCAN(id, data);
     selectedChargeInt->DecodeCAN(id, data);
     selectedBMS->DecodeCAN(id, (uint8_t *)data);
     selectedDCDC->DecodeCAN(id, (uint8_t *)data);
