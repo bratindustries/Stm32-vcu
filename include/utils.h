@@ -26,8 +26,8 @@
 
 #include "canhardware.h"
 #include "errormessage.h"
-#include "shifter.h"
-#include "vehicle.h"
+#include "shifters/shifter.h"
+#include "vehicles/vehicle.h"
 
 namespace utils {
 enum MeasurementSource {

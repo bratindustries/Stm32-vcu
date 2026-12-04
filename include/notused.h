@@ -24,7 +24,7 @@
 
 /*  Dummy library for whrn no charge interface is used. */
 
-#include "chargerint.h"
+#include "chargers/chargerint.h"
 #include <stdint.h>
 
 class notused : public Chargerint {

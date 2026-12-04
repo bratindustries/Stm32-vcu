@@ -20,7 +20,7 @@
 #ifndef NOVEHICLE_H_INCLUDED
 #define NOVEHICLE_H_INCLUDED
 
-#include <vehicle.h>
+#include <vehicles/vehicle.h>
 
 class NoVehicle : public Vehicle {
 public:

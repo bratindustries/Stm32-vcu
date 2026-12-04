@@ -25,7 +25,7 @@
 /*  Dummy library for when no Inverter interface is used.
 
 */
-#include <inverter.h>
+#include <inverters/inverter.h>
 
 class NoInverterClass : public Inverter {
 

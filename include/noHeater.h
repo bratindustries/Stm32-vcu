@@ -22,7 +22,7 @@
 #ifndef NOHEATER_H
 #define NOHEATER_H
 
-#include <heater.h>
+#include <HVAC/heater.h>
 
 class noHeater : public Heater {
 

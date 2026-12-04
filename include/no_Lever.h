@@ -26,7 +26,7 @@
 #ifndef no_Lever_h
 #define no_Lever_h
 
-#include "shifter.h"
+#include "shifters/shifter.h"
 
 class no_Lever : public Shifter {
 public:

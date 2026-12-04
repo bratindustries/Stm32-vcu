@@ -25,7 +25,7 @@
 /*  This library supports the various opensource tesla charger controllers e.g.
  * PCS , Gen2/3 etc. */
 
-#include "chargerhw.h"
+#include "chargers/chargerhw.h"
 #include "my_fp.h"
 #include "params.h"
 #include <stdint.h>
