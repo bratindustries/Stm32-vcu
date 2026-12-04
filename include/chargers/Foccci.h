@@ -29,6 +29,7 @@ https://github.com/uhi22/ccs32clara
 */
 
 #include "chargers/chargerint.h"
+#include "chargers/ProximityPilot.h"
 #include "my_fp.h"
 #include "my_math.h"
 #include "params.h"
@@ -49,9 +50,11 @@ public:
   bool DCFCRequest(bool RunCh);
   bool ACRequest(bool RunCh);
   void CCS_Pwr_Con();
+  CanProximityPilot &GetProximityPilot() { return proximityPilot; }
 
 private:
-  static void handle357(uint32_t data[2]);
+  CanProximityPilot proximityPilot;
+  void handle357(uint32_t data[2]);
   static void handle109(uint32_t data[2]);
   static void handle596(uint32_t data[2]);
   static void Chg_Timers();

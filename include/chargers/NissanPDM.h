@@ -23,6 +23,7 @@
 #define NISSANPDM_H
 
 #include "chargers/chargerhw.h"
+#include "chargers/ProximityPilot.h"
 #include "my_fp.h"
 #include <stdint.h>
 
@@ -32,6 +33,7 @@ public:
   void Task10Ms();
   void Task100Ms();
   bool ControlCharge(bool RunCh, bool ACReq);
+  bool ChargingAvailable() override;
   //   void SetTorque(float torque);
   //   float GetMotorTemperature() { return motor_temp; }
   //   float GetInverterTemperature() { return inv_temp; }
@@ -39,8 +41,10 @@ public:
   //   float GetMotorSpeed() { return speed / 2; }
   //   int GetInverterState() { return error; }
   void SetCanInterface(CanHardware *c);
+  CanProximityPilot &GetProximityPilot() { return proximityPilot; }
 
 private:
+  CanProximityPilot proximityPilot;
   static void nissan_crc(uint8_t *data, uint8_t polynomial);
   static int8_t fahrenheit_to_celsius(uint16_t fahrenheit);
   //   uint32_t lastRecv;

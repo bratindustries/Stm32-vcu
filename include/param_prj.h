@@ -19,14 +19,14 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#define VER 2.41A
+#define VER 2.41-BRAT-testing
 
 /* Entries must be ordered as follows:
    1. Saveable parameters (id != 0)
    2. Temporary parameters (id = 0)
    3. Display values
  */
-// Next param id (increase when adding new parameter!): 166
+// Next param id (increase when adding new parameter!): 167
 /*              category     name         unit       min     max     default id
  */
 #define PARAM_LIST                                                             \
@@ -36,8 +36,8 @@
   PARAM_ENTRY(CAT_SETUP, Transmission, TRNMODES, 0, 1, 0, 78)                  \
   PARAM_ENTRY(CAT_SETUP, interface, CHGINT, 0, 4, 0, 39)                       \
   PARAM_ENTRY(CAT_SETUP, chargemodes, CHGMODS, 0, 6, 0, 37)                    \
-  PARAM_ENTRY(CAT_SETUP, BMS_Mode, BMSMODES, 0, 5, 0, 90)                      \
-  PARAM_ENTRY(CAT_SETUP, ShuntType, SHNTYPE, 0, 4, 0, 88)                      \
+  PARAM_ENTRY(CAT_SETUP, BMS_Mode, BMSMODES, 0, 6, 0, 90)                      \
+  PARAM_ENTRY(CAT_SETUP, ShuntType, SHNTYPE, 0, 5, 0, 88)                      \
   PARAM_ENTRY(CAT_SETUP, InverterCan, CAN_DEV, 0, 1, 0, 70)                    \
   PARAM_ENTRY(CAT_SETUP, VehicleCan, CAN_DEV, 0, 1, 1, 71)                     \
   PARAM_ENTRY(CAT_SETUP, ShuntCan, CAN_DEV, 0, 1, 0, 72)                       \
@@ -150,6 +150,11 @@
   PARAM_ENTRY(CAT_IOPINS, DigiPot2Step, "dig", 0, 255, 0, 118)                 \
   PARAM_ENTRY(CAT_IOPINS, FanTemp, "°C", 0, 100, 40, 134)                      \
   PARAM_ENTRY(CAT_IOPINS, TachoPPR, "PPR", 0, 100, 2, 136)                     \
+  PARAM_ENTRY(CAT_12V, uauxGain, "", 1, 500, 210, 157)                         \
+  PARAM_ENTRY(CAT_12V, minVolts, "", 11, 13, 12, 158)                          \
+  PARAM_ENTRY(CAT_12V, allowWakeup, ONOFF, 0, 1, 0, 159)                       \
+  PARAM_ENTRY(CAT_12V, wakeupMin, "Mins", 0, 20, 0, 160)                       \
+  PARAM_ENTRY(CAT_12V, wakeupDelay, "Mins", 1, 1440, 90, 166)                  \
   PARAM_ENTRY(CAT_SHUNT, IsaInit, ONOFF, 0, 1, 0, 75)                          \
   PARAM_ENTRY(CAT_SHUNT, IsaSocReset, ONOFF, 0, 1, 0, 162)                     \
   PARAM_ENTRY(CAT_SHUNT, IsaFullVolt, "V", 0, 1000, 400, 163)                  \
@@ -188,6 +193,7 @@
   VALUE_ENTRY(BMS_Tmin, "°C", 2086)                                            \
   VALUE_ENTRY(BMS_Tmax, "°C", 2087)                                            \
   VALUE_ENTRY(BMS_ChargeLim, "A", 2088)                                        \
+  VALUE_ENTRY(BMS_DischargeLim, "A", 2126)                                     \
   VALUE_ENTRY(BMS_MaxInput, "kW", 2105)                                        \
   VALUE_ENTRY(BMS_MaxOutput, "kW", 2106)                                       \
   VALUE_ENTRY(BMS_MaxCharge, "W", 2101)                                        \
@@ -261,6 +267,8 @@
   VALUE_ENTRY(udcheater, "V", 2097)                                            \
   VALUE_ENTRY(powerheater, "W", 2098)                                          \
   VALUE_ENTRY(VehLockSt, ONOFF, 2100)                                          \
+  VALUE_ENTRY(maintainWakeups, "", 2124)                                       \
+  VALUE_ENTRY(minsUntilAllowedAgain, "", 2125)                                 \
   VALUE_ENTRY(uptime, "sec", 2113)                                             \
   VALUE_ENTRY(MG1Torque, "", 2114)                                             \
   VALUE_ENTRY(MG2Torque, "", 2115)                                             \
@@ -273,7 +281,7 @@
   VALUE_ENTRY(DMA_ConsecFail, "", 2122)                                        \
   VALUE_ENTRY(HTM_State, "", 2123)
 
-// Next value Id: 2124
+// Next value Id: 2127
 
 // Dead params
 /*
@@ -300,7 +308,7 @@
   "17=GS450pump, 18=PwmTempGauge, 19=PwmSocGauge"
 #define APINFUNCS "0=None, 1=ProxPilot, 2=BrakeVacSensor, 3=HeaterPot"
 #define SHIFTERS "0=None, 1=BMW_F30, 2=JLR_G1, 3=JLR_G2, 4=BMW_E65"
-#define SHNTYPE "0=None, 1=ISA, 2=SBOX, 3=VAG. 4=ISA_udcsw"
+#define SHNTYPE "0=None, 1=ISA, 2=SBOX, 3=VAG, 4=ISA_udcsw, 5=Tesla HVC"
 #define DMODES "0=CLOSED, 1=OPEN, 2=ERROR, 3=INVALID"
 #define POTMODES "0=SingleChannel, 1=DualChannel"
 #define BTNSWITCH "0=Button, 1=Switch, 2=CAN"
@@ -316,8 +324,8 @@
   "8=BMW_E31"
 #define BMSMODES                                                               \
   "0=Off, 1=SimpBMS, 2=TiDaisychainSingle, 3=TiDaisychainDual, 4=LeafBms, "    \
-  "5=RenaultKangoo33"
-#define OPMODES "0=Off, 1=Run, 2=Precharge, 3=PchFail, 4=Charge, 5=Preheat"
+  "5=RenaultKangoo33, 6=Tesla M3 BMS"
+#define OPMODES "0=Off, 1=Run, 2=Precharge, 3=PchFail, 4=Charge, 5=Preheat, 6=12VMaintain"
 #define DOW "0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat"
 #define CHGTYPS "0=Off, 1=AC, 2=DCFC"
 #define DCDCTYPES "0=NoDCDC, 1=TeslaG2, 2=DCDCElcon"
@@ -366,6 +374,7 @@
 #define CAT_LEXUS "Gearbox Control"
 #define CAT_CHARGER "Charger Control"
 #define CAT_DCDC "DC-DC Converter"
+#define CAT_12V "12V Battery"
 #define CAT_SHUNT "ISA Shunt Control"
 #define CAT_IOPINS "General Purpose I/O"
 #define CAT_PWM "PWM Control"
@@ -390,10 +399,13 @@ enum modes {
   MOD_PCHFAIL,
   MOD_CHARGE,
   MOD_PREHEAT,
+  MOD_MAINTAIN,
   MOD_LAST
 };
 
 enum ctyps { OFF = 0, AC = 1, DCFC = 2, DCEXT = 4 };
+
+constexpr int ShuntTeslaHVC = 5;
 
 enum _tripmodes { TRIP_ALLOFF = 0, TRIP_DCSWON, TRIP_PRECHARGEON };
 
@@ -451,7 +463,8 @@ enum BMSModes {
   BMSModeDaisychainSingleBMS = 2,
   BMSModeDaisychainDualBMS = 3,
   BMSModeLeafBMS = 4,
-  BMSRenaultKangoo33BMS = 5
+  BMSRenaultKangoo33BMS = 5,
+  BMSModeTeslaHVC = 6
 };
 
 enum DCDCModes {

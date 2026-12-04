@@ -102,6 +102,7 @@ void VWBOX::ControlContactors(int opmode, bool prechargeComplete,
   case 1: // Run
   case 4: // Charge
   case 5: // Preheat
+  case MOD_MAINTAIN:
     bytes[2] = bytes[2] | 0x1;
     ;                           // Neg on
     bytes[1] = bytes[1] | 0x50; // main on and prech on

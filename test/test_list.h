@@ -28,8 +28,35 @@ public:
   virtual void RunTest();
 };
 
+class Maintainer12VTest : public IUnitTest {
+public:
+  virtual void RunTest();
+};
+
+class ProximityPilotTest : public IUnitTest {
+public:
+  virtual void RunTest();
+};
+
+class AcChargeControlTest : public IUnitTest {
+public:
+  virtual void RunTest();
+};
+
+class M3HvcShuntTest : public IUnitTest {
+public:
+  void RunTest() override;
+};
+
+class TeslaHvcBmsTest : public IUnitTest {
+public:
+  void RunTest() override;
+};
+
 #ifdef EXPORT_TESTLIST
-IUnitTest *testList[] = {new ThrottleTest(), NULL};
+IUnitTest *testList[] = {new ThrottleTest(), new Maintainer12VTest(),
+                        new ProximityPilotTest(), new AcChargeControlTest(),
+                        new M3HvcShuntTest(), new TeslaHvcBmsTest(), NULL};
 #endif
 
 #endif // TEST_LIST_H_INCLUDED

@@ -38,6 +38,7 @@ BMS:
 - leaf bms
 - kangoo bms
 - Ti daisychain bms
+- Tesla M3 BMS (cell voltage and temperature min/max, pack voltage/current)
 - can mappable
 
 Vehicles: 

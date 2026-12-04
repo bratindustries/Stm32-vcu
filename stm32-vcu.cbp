@@ -68,6 +68,8 @@
 		<Unit filename="include/HVAC/MGCoolantHeater.h" />
 		<Unit filename="include/MGgen2V2Lcharger.h" />
 		<Unit filename="include/chargers/NissanPDM.h" />
+		<Unit filename="include/chargers/ProximityPilot.h" />
+		<Unit filename="include/chargers/AcChargeControl.h" />
 		<Unit filename="include/NoInverter.h" />
 		<Unit filename="include/NoVehicle.h" />
 		<Unit filename="include/HVAC/OutlanderCanHeater.h" />
@@ -97,8 +99,10 @@
 		<Unit filename="include/inverters/inverter.h" />
 		<Unit filename="include/iomatrix.h" />
 		<Unit filename="include/isa_shunt.h" />
+		<Unit filename="include/m3hvcshunt.h" />
 		<Unit filename="include/bms/kangoobms.h" />
 		<Unit filename="include/bms/leafbms.h" />
+		<Unit filename="include/bms/teslahvcbms.h" />
 		<Unit filename="include/inverters/leafinv.h" />
 		<Unit filename="include/noCompressor.h" />
 		<Unit filename="include/noHeater.h" />
@@ -190,12 +194,16 @@
 		<Unit filename="src/inverters/i3LIM.cpp" />
 		<Unit filename="src/iomatrix.cpp" />
 		<Unit filename="src/isa_shunt.cpp" />
+		<Unit filename="src/m3hvcshunt.cpp" />
 		<Unit filename="src/bms/kangoobms.cpp" />
 		<Unit filename="src/bms/leafbms.cpp" />
+		<Unit filename="src/bms/teslahvcbms.cpp" />
 		<Unit filename="src/inverters/leafinv.cpp" />
 		<Unit filename="src/chargers/outlanderCharger.cpp" />
 		<Unit filename="src/inverters/outlanderinverter.cpp" />
 		<Unit filename="src/bms/simpbms.cpp" />
+		<Unit filename="include/dcdc/Maintainer12V.h" />
+		<Unit filename="src/dcdc/Maintainer12V.cpp" />
 		<Unit filename="src/stm32_vcu.cpp" />
 		<Unit filename="src/vehicles/subaruvehicle.cpp" />
 		<Unit filename="src/temp_meas.cpp" />

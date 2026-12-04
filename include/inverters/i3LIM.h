@@ -26,6 +26,7 @@
 
 #include "canhardware.h"
 #include "chargers/chargerint.h"
+#include "chargers/ProximityPilot.h"
 #include <stdint.h>
 
 class i3LIMClass : public Chargerint {
@@ -37,8 +38,10 @@ public:
   void Task200Ms() override;
   bool DCFCRequest(bool RunCh) override;
   bool ACRequest(bool RunCh) override;
+  CanProximityPilot &GetProximityPilot() { return proximityPilot; }
 
 private:
+  CanProximityPilot proximityPilot;
   void handle3B4(uint32_t data[2]);
   void handle29E(uint32_t data[2]);
   void handle2B2(uint32_t data[2]);

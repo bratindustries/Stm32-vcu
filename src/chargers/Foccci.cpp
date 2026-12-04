@@ -82,6 +82,7 @@ static uint8_t CanConfigRxArr[7][8] = {
     {0x58, 0x03, 0x00, 0x00, 0x20, 0x00, 0x07, 0x1}};
 
 void FoccciClass::SetCanInterface(CanHardware *c) {
+  proximityPilot.Reset();
   can = c;
 
   can->RegisterUserMessage(0x357);
@@ -193,6 +194,7 @@ void FoccciClass::handle357(uint32_t data[2]) // FOCCCI Charge Port Info
   }
 
   Param::SetInt(Param::PlugDet, PlugPres);
+  proximityPilot.Update(PlugPres);
   Param::SetInt(Param::PilotTyp, CP_Mode);
 
   if (PlugPres && CANaliveCnt == 0) // Keep talking to Foccci while plug present

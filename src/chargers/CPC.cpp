@@ -45,6 +45,7 @@ static uint8_t ChargePortStatus = 0;
 #define PlugError 0x4
 
 void CPCClass::SetCanInterface(CanHardware *c) {
+  proximityPilot.Reset();
   can = c;
 
   can->RegisterUserMessage(0x357);
@@ -121,6 +122,7 @@ void CPCClass::handle357(uint32_t data[2]) // Lim data
   }
 
   Param::SetInt(Param::PlugDet, PlusPres);
+  proximityPilot.Update(PlusPres);
   Param::SetInt(Param::PilotTyp, CP_Mode);
 }
 

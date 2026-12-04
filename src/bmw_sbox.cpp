@@ -175,6 +175,7 @@ void SBOX::ControlContactors(int opmode, bool prechargeComplete,
   case 1:          // Run
   case 4:          // Charge
   case 5:          // Preheat
+  case MOD_MAINTAIN:
     CCByte = 0xAA; // All contactors activated
     break;
 

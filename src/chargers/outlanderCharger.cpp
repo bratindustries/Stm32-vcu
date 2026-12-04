@@ -27,6 +27,7 @@
  * Converter. */
 #define TIMERRESET 300 // 30 seconds in the 100ms task
 #define EVSEDUTYSTALE 5 // 500ms without 0x38A makes the pilot reading stale
+#define EVSERETRYTICKS 600 // 60s idle before retrying an OBC wakeup without CP
 #define OUTLANDERMAXCURRENT 0x78 // 12.0A DC, 0.1A per bit
 #define MINIMUMACVOLTS 100 // conservative startup value before 0x389 updates
 
@@ -57,6 +58,10 @@ static uint16_t EvseCurrentLimit(uint8_t duty) {
   return 0;
 }
 
+bool outlanderCharger::ChargingAvailable() {
+  return evseDutyAge <= EVSEDUTYSTALE && EvseCurrentLimit(evseDuty) > 0;
+}
+
 bool outlanderCharger::ControlCharge(bool RunCh, bool ACReq) {
   bool proxRequest = RunCh && Param::GetBool(Param::PlugDet);
 
@@ -64,6 +69,15 @@ bool outlanderCharger::ControlCharge(bool RunCh, bool ACReq) {
   // Allow precharge to bring up IGCT before waiting for 0x38A. Task100Ms
   // keeps requested current at zero until a fresh, valid pilot arrives.
   if (proxRequest) {
+    // A returning EVSE may restore CP while PP remains connected. Recover
+    // from the pilot timeout without requiring an artificial unplug. If IGCT
+    // must be powered before CP can be read, periodically retry the wakeup;
+    // Task100Ms still requests zero current until a fresh pilot arrives.
+    if (EvseTimeout && (ChargingAvailable() || pilotRetryTicks == 0)) {
+      EvseTimeout = false;
+      EvseTimer = TIMERRESET;
+      pilotRetryTicks = 0;
+    }
     clearToStart = !EvseTimeout;
     return clearToStart;
   }
@@ -72,6 +86,7 @@ bool outlanderCharger::ControlCharge(bool RunCh, bool ACReq) {
   // next plug-in is allowed to make a new attempt.
   EvseTimeout = false;
   EvseTimer = TIMERRESET;
+  pilotRetryTicks = 0;
 
   int chgmode = Param::GetInt(Param::interface);
   switch (chgmode) {
@@ -195,8 +210,9 @@ void outlanderCharger::Task100Ms() {
     if (!pilotValid) {
       if (EvseTimer > 0) {
         EvseTimer--;
-      } else {
+      } else if (!EvseTimeout) {
         EvseTimeout = true; // time out once EvseTimer hits 0
+        pilotRetryTicks = EVSERETRYTICKS;
       }
     } else {
       EvseTimer = TIMERRESET; // reset timer
@@ -222,7 +238,9 @@ void outlanderCharger::Task100Ms() {
         maxCurrent = OUTLANDERMAXCURRENT;
     }
 
-    if (!pilotValid || currentRamp > maxCurrent)
+    if (!pilotValid || !clearToStart)
+      currentRamp = 0;
+    else if (currentRamp > maxCurrent)
       currentRamp = maxCurrent;
 
     if (clearToStart) {
@@ -254,6 +272,8 @@ void outlanderCharger::Task100Ms() {
     }
 
   } else {
+    if (EvseTimeout && pilotRetryTicks > 0)
+      --pilotRetryTicks;
     // Clear the pilot captured by the completed charge session. Continue
     // ageing any 0x38A received while idle so the AC fallback cannot use a
     // stale duty value indefinitely.

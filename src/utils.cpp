@@ -27,6 +27,7 @@
 #include "hwinit.h"
 #include "iomatrix.h"
 #include "isa_shunt.h"
+#include "m3hvcshunt.h"
 #include "my_math.h"
 #include "throttle.h"
 #include "vag_sbox.h"
@@ -85,18 +86,28 @@ static int GetSelectedUdcSource() {
 
 float GetIdc() { return Param::GetFloat(Param::idc); }
 
-bool IdcAvailable() { return GetSelectedIdcSource() >= 0; }
+bool IdcAvailable() {
+  return Param::GetInt(Param::ShuntType) == ShuntTeslaHVC ||
+         GetSelectedIdcSource() >= 0;
+}
 
 bool IdcFresh() {
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    return M3HvcShunt::CurrentFresh();
   int source = GetSelectedIdcSource();
   return source >= 0 && idcAge[source] < MEASUREMENT_TIMEOUT_TICKS;
 }
 
 float GetUdc() { return Param::GetFloat(Param::udc); }
 
-bool UdcAvailable() { return GetSelectedUdcSource() >= 0; }
+bool UdcAvailable() {
+  return Param::GetInt(Param::ShuntType) == ShuntTeslaHVC ||
+         GetSelectedUdcSource() >= 0;
+}
 
 bool UdcFresh() {
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    return M3HvcShunt::LinkFresh();
   int source = GetSelectedUdcSource();
   return source >= 0 && udcAge[source] < MEASUREMENT_TIMEOUT_TICKS;
 }
@@ -409,7 +420,7 @@ void SelectDirection(Vehicle *vehicle, Shifter *shifter) {
   Param::SetInt(Param::dir, selectedDir); // final writing of DIR
 }
 
-float ProcessUdc(int motorSpeed) {
+float ProcessUdc(int motorSpeed, bool voltageFresh) {
   float udc = GetUdc();
 
   if (Param::GetInt(Param::ShuntType) == 0) {
@@ -521,12 +532,12 @@ float ProcessUdc(int motorSpeed) {
   // Calculate "12V" supply voltage from voltage divider on mprot pin
   // 1.2/(4.7+1.2)/3.33*4095 = 250 -> make it a bit less for pin losses etc
   // HW_REV1 had 3.9k resistors
-  int uauxGain = 210; //!! hard coded AUX gain
+  int uauxGain = MAX(1, Param::GetInt(Param::uauxGain));
   Param::SetFloat(Param::uaux, ((float)AnaIn::uaux.Get()) / uauxGain);
 
   float udclim = Param::GetFloat(Param::udclim);
 
-  if (udc > udclim) {
+  if (voltageFresh && udc > udclim) {
     if (ABS(motorSpeed) <
         50) // If motor is stationary, over voltage comes from outside
     {

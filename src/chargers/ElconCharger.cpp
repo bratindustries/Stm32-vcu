@@ -57,8 +57,9 @@ void ElconCharger::handle18FF50E5(uint32_t data[2]) {
 }
 
 void ElconCharger::Task200Ms() {
-  uint8_t bytes[8];
-  if (ChRun == true) {
+  uint8_t bytes[8] = {0};
+  bytes[4] = 0x01; // Explicit disable when charge permission is absent.
+  if (ChRun && Param::GetInt(Param::udc) > 0) {
     HVvolts = Param::GetInt(Param::udc);
     HVspnt = Param::GetInt(Param::Voltspnt);
     HVpwr = Param::GetInt(Param::Pwrspnt);
@@ -90,14 +91,6 @@ void ElconCharger::Task200Ms() {
 }
 
 bool ElconCharger::ControlCharge(bool RunCh, bool ACReq) {
-  if (RunCh == true &&
-      ACReq == true) // check okay to keep charging, Elcon is dumb charger so no
-                     // handling required here.
-  {
-    ChRun = ACReq;
-    return true;
-
-  } else {
-    return false;
-  }
+  ChRun = RunCh && ACReq;
+  return ChRun;
 }

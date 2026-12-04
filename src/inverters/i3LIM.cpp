@@ -105,6 +105,7 @@ static uint8_t CONT_Ctrl = 0; // 4 bits with DC ccs contactor command.
 static uint8_t CCSI_Spnt = 0;
 
 void i3LIMClass::SetCanInterface(CanHardware *c) {
+  proximityPilot.Reset();
   can = c;
 
   can->RegisterUserMessage(0x3B4);
@@ -160,6 +161,7 @@ void i3LIMClass::handle3B4(uint32_t data[2]) // Lim data
   Param::SetInt(Param::CableLim, PP_Amps);
   bool PP = (bytes[2] & 0x1);
   Param::SetInt(Param::PlugDet, PP);
+  proximityPilot.Update(PP);
   CP_Mode = (bytes[4] & 0x7);
 
   Param::SetInt(Param::PilotTyp, CP_Mode);

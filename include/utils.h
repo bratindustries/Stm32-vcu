@@ -50,7 +50,7 @@ inline float changeFloat(float x, float in_min, float in_max, float out_min,
 
 float GetUserThrottleCommand(CanHardware *);
 float ProcessThrottle(int);
-float ProcessUdc(int);
+float ProcessUdc(int motorSpeed, bool voltageFresh = true);
 // Get returns the last published value even if it is stale. Available means
 // the configured source supports that measurement. Fresh additionally means
 // a valid source frame was received within the watchdog timeout.

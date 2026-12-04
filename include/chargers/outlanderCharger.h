@@ -40,6 +40,7 @@ public:
   void DecodeCAN(int id, uint32_t data[2]);
   void Task100Ms();
   bool ControlCharge(bool RunCh, bool ACReq);
+  bool ChargingAvailable() override;
   void SetCanInterface(CanHardware *c);
 
 private:
@@ -47,6 +48,7 @@ private:
   uint16_t setVolts, actVolts, termAmps;
   int16_t actAmps;
   uint8_t currentRamp;
+  uint16_t pilotRetryTicks = 0;
   bool clearToStart = false, shutDownReq = false, pwmON = false;
   static uint8_t chgStatus, evseDuty, evseDutyAge;
   static float dcBusV, temp_1, temp_2, ACVolts, DCAmps, ACAmps;

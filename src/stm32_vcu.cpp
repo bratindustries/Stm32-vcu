@@ -33,6 +33,7 @@
 #include "shifters/E65_Lever.h"
 #include "chargers/ElconCharger.h"
 #include "dcdc/ElconDCDC.h"
+#include "dcdc/Maintainer12V.h"
 #include "shifters/F30_Lever.h"
 #include "chargers/Foccci.h"
 #include "inverters/GS450H.h"
@@ -40,6 +41,8 @@
 #include "shifters/JLR_G2.h"
 #include "HVAC/MGCoolantHeater.h"
 #include "chargers/NissanPDM.h"
+#include "chargers/AcChargeControl.h"
+#include "chargers/ProximityPilot.h"
 #include "NoInverter.h"
 #include "NoVehicle.h"
 #include "HVAC/OutlanderCanHeater.h"
@@ -71,6 +74,7 @@
 #include "inverters/inverter.h"
 #include "iomatrix.h"
 #include "isa_shunt.h"
+#include "m3hvcshunt.h"
 #include "bms/kangoobms.h"
 #include "bms/leafbms.h"
 #include "inverters/leafinv.h"
@@ -90,6 +94,7 @@
 #include "sdocommands.h"
 #include "shifters/shifter.h"
 #include "bms/simpbms.h"
+#include "bms/teslahvcbms.h"
 #include "stm32_can.h"
 #include "stm32scheduler.h"
 #include "vehicles/subaruvehicle.h"
@@ -112,17 +117,11 @@
 #include <stdint.h>
 
 #define PRECHARGE_TIMEOUT 5 // 5s
-#define PP_UNPLUG_CONFIRM_TICKS 5 // 5 x 200ms = 1s confirmed unplug
 
 // Stored in the STM32 backup domain so an AC completion lock survives a CPU
 // reset or short 12V brownout. Each value includes a signature so unrelated or
 // uninitialised backup-register contents are rejected.
-enum PersistentAcSessionState : uint16_t {
-  AC_SESSION_IDLE = 0xAC00,
-  AC_SESSION_ACTIVE = 0xAC01,
-  AC_SESSION_LOCKED_PLUGGED = 0xAC02,
-  AC_SESSION_LOCKED_UNPLUGGED = 0xAC03
-};
+using PersistentAcSessionState = AcChargeSession::State;
 
 #define PRINT_JSON 0
 
@@ -134,12 +133,9 @@ extern "C" void __cxa_pure_virtual() {
 static Stm32Scheduler *scheduler;
 static bool chargeMode = false;
 static bool chargeModeDC = false;
-static bool ChgLck = false;
-static bool acSessionActive = false;
-static bool acChargeStateSeen = false;
-static bool ppUnplugConfirmed = false;
-static uint8_t ppUnplugTicks = 0;
-static PersistentAcSessionState persistentAcSessionState = AC_SESSION_IDLE;
+static AcChargeSession ChgLck;
+static AcChargeTimer acChargeTimer;
+static PersistentAcSessionState persistentAcSessionState = AcChargeSession::Idle;
 static CanHardware *canInterface[3];
 // Reset at most once per charge-mode session.
 static uint16_t isaSocQualifyTicks = 0;
@@ -153,10 +149,6 @@ static uint8_t ChgSet; // Temp variable storing Param::Chgctrl. 0=enable,
 static bool RunACChg = false;
 static bool RunDCChg = true; // DC charging is controlled by its interface,
                              // not by Chgctrl.
-static uint8_t ChgHrs_tmp;
-static uint8_t ChgMins_tmp;
-static uint16_t ChgDur_tmp;
-static uint32_t ChgTicks = 0, ChgTicks_1Min = 0;
 static bool StartSig = false;
 static bool ACrequest = false;
 static bool initbyStart = false;
@@ -229,6 +221,7 @@ static SimpBMS BMSsimp;
 static LeafBMS BMSleaf;
 static DaisychainBMS BMSdaisychain;
 static KangooBMS BMSRenaultKangoo33;
+static TeslaHvcBMS BMSTeslaHVC;
 static DCDC DCDCnone;
 static TeslaDCDC DCDCTesla;
 static ElconDCDC ElconDC;
@@ -239,17 +232,27 @@ static Shifter shifterNone;
 static RearOutlanderInverter rearoutlanderInv;
 static LinBus *lin;
 static Preheater preheater;
+static Maintainer12V maintainer12V;
 
-static PersistentAcSessionState ReadPersistentAcSessionState() {
-  switch ((uint16_t)BKP_DR1) {
-  case AC_SESSION_ACTIVE:
-    return AC_SESSION_ACTIVE;
-  case AC_SESSION_LOCKED_PLUGGED:
-    return AC_SESSION_LOCKED_PLUGGED;
-  case AC_SESSION_LOCKED_UNPLUGGED:
-    return AC_SESSION_LOCKED_UNPLUGGED;
+static bool LocalProximityPilotConfigured() {
+  return Param::GetInt(Param::GPA1Func) == IOMatrix::PILOT_PROX ||
+         Param::GetInt(Param::GPA2Func) == IOMatrix::PILOT_PROX;
+}
+
+static CanProximityPilot *GetCanProximityPilot() {
+  // The charge-port interface owns plug detection when both it and a Leaf
+  // charger are selected. Never fall back to another device on missing data.
+  switch (Param::GetInt(Param::interface)) {
+  case ChargeInterfaces::i3LIM:
+    return &LIMFC.GetProximityPilot();
+  case ChargeInterfaces::CPC:
+    return &CPCcan.GetProximityPilot();
+  case ChargeInterfaces::Foccci:
+    return &Focccican.GetProximityPilot();
   default:
-    return AC_SESSION_IDLE;
+    if (Param::GetInt(Param::chargemodes) == ChargeModes::Leaf_PDM)
+      return &chargerPDM.GetProximityPilot();
+    return nullptr;
   }
 }
 
@@ -266,48 +269,24 @@ static void SetPersistentAcSessionState(PersistentAcSessionState state) {
 
 static void RestorePersistentAcSessionState() {
   const bool proxPilotConfigured =
-      Param::GetInt(Param::GPA1Func) == IOMatrix::PILOT_PROX ||
-      Param::GetInt(Param::GPA2Func) == IOMatrix::PILOT_PROX;
+      LocalProximityPilotConfigured() || GetCanProximityPilot() != nullptr;
 
-  persistentAcSessionState = ReadPersistentAcSessionState();
-
-  if (!proxPilotConfigured) {
-    // This restart protection can only be re-armed by a physical PP cycle.
-    // Do not retain it on configurations without a proximity-pilot input.
-    SetPersistentAcSessionState(AC_SESSION_IDLE);
-    return;
-  }
-
-  if (persistentAcSessionState != AC_SESSION_IDLE) {
-    ChgLck = true;
+  persistentAcSessionState = static_cast<PersistentAcSessionState>(BKP_DR1);
+  ChgLck.Restore(persistentAcSessionState, proxPilotConfigured);
+  // Clear legacy active-session markers and invalid backup contents. Only
+  // actual completion/unplug locks survive a restart.
+  SetPersistentAcSessionState(ChgLck.GetState());
+  if (ChgLck.IsLocked())
     RunACChg = false;
-
-    // If unplug had already been confirmed before the reset, a fresh plugged
-    // reading represents the required new plug-in and may clear the lock.
-    ppUnplugConfirmed =
-        persistentAcSessionState == AC_SESSION_LOCKED_UNPLUGGED;
-  }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 static void Ms200Task(void) {
   int opmode = Param::GetInt(Param::opmode);
+  const bool localProxPilotConfigured = LocalProximityPilotConfigured();
+  CanProximityPilot *canProximityPilot = GetCanProximityPilot();
   const bool proxPilotConfigured =
-      Param::GetInt(Param::GPA1Func) == IOMatrix::PILOT_PROX ||
-      Param::GetInt(Param::GPA2Func) == IOMatrix::PILOT_PROX;
-
-  // Remember that this AC request made it all the way into charge mode. If
-  // another part of the state machine forces it out while the request remains
-  // asserted, latch the completed/aborted session before it can precharge
-  // again.
-  if (acSessionActive && opmode == MOD_CHARGE && !chargeModeDC)
-    acChargeStateSeen = true;
-  if (acChargeStateSeen && opmode != MOD_CHARGE) {
-    RunACChg = false;
-    ChgLck = true;
-    if (proxPilotConfigured)
-      SetPersistentAcSessionState(AC_SESSION_LOCKED_PLUGGED);
-  }
+      localProxPilotConfigured || canProximityPilot != nullptr;
 
   selectedVehicle->Task200Ms();
   if (opmode == MOD_CHARGE)
@@ -334,88 +313,34 @@ static void Ms200Task(void) {
   Param::SetInt(Param::Min, minutes);
   Param::SetInt(Param::Sec, seconds);
   Param::SetInt(Param::uptime, rtc_get_counter_val());
-  Param::SetInt(Param::ChgT, ChgDur_tmp);
 
-  // Set independent AC and DC charge permissions.
+  // A timer session keeps its remaining duration across CP/EVSE outages,
+  // even after the scheduled start minute has passed. Disable remains final.
+  RunACChg = ChgSet == 0 ||
+             (ChgSet == 2 && acChargeTimer.Request(days, hours, minutes));
 
-  if (ChgSet == 2 && !ChgLck) // if in timer mode and not locked out from a
-                              // previous full charge.
-  {
-    if (opmode != MOD_CHARGE) {
-      if ((ChgHrs_tmp == hours) && (ChgMins_tmp == minutes) &&
-          (ChgDur_tmp != 0))
-        RunACChg = true; // if we arrive at set charge time and duration is
-                         // non-zero, allow AC charging
-      else
-        RunACChg = false;
-    }
-
-    if (opmode == MOD_CHARGE && !chargeModeDC) {
-      if (ChgTicks != 0) {
-        ChgTicks--; // decrement charge timer ticks
-        ChgTicks_1Min++;
-      }
-
-      if (ChgTicks == 0) {
-        RunACChg = false; // end AC charge if still charging when timer expires
-        ChgTicks = (GetInt(Param::Chg_Dur) * 300); // recharge the tick timer
-      }
-
-      if (ChgTicks_1Min == 300) {
-        ChgTicks_1Min = 0;
-        ChgDur_tmp--; // countdown minutes of charge time remaining.
-      }
-    }
-  }
-  if (ChgSet == 0 && !ChgLck)
-    RunACChg = true; // enable AC charging from webui if we are not locked out
-                     // from an automatic termination
-  if (ChgSet == 1)
-    RunACChg = false; // disable AC charging from webui
-
-  // Handle PP on the charging port. Proximity pilot only controls AC charging.
-  if (proxPilotConfigured) {
+  // Local PP has priority over the selected CAN charge-port/charger PP.
+  // Proximity pilot only controls AC charging.
+  ProximityPilotState ppState = ProximityPilotState::Unknown;
+  if (localProxPilotConfigured) {
     int ppThresh = Param::GetInt(Param::ppthresh);
     int ppValue = IOMatrix::GetAnaloguePin(IOMatrix::PILOT_PROX)->Get();
     Param::SetInt(Param::PPVal, ppValue);
+    ppState = ppValue <= ppThresh ? ProximityPilotState::Plugged
+                                  : ProximityPilotState::Unplugged;
+  } else if (canProximityPilot != nullptr) {
+    ppState = canProximityPilot->Read();
+  }
 
-    // Re-arm a completed AC session only after PP has continuously reported
-    // unplugged, followed by a new plug-in. This prevents a PP transient while
-    // the EVSE or OBC is shutting down from clearing the completion latch.
-    if (ppValue <= ppThresh) {
-      if (ChgLck && ppUnplugConfirmed) {
-        ChgLck = false;
-        acSessionActive = false;
-        acChargeStateSeen = false;
-        SetPersistentAcSessionState(AC_SESSION_IDLE);
-      }
-      ppUnplugTicks = 0;
-      ppUnplugConfirmed = false;
+  // Physical PP loss ends an active session. CP/request loss alone does not.
+  // Re-arm only after five unplugged samples and a subsequent plug-in.
+  ChgLck.UpdatePilot(ppState);
 
-      if (ChgSet == 1 && !ChgLck) {
-        RunACChg = true;
-      }
-      Param::SetInt(Param::PlugDet, 1);
-    } else if (ppValue > ppThresh) {
-      // Stop immediately on a possible unplug, but do not clear ChgLck until
-      // the unplug has been confirmed and a subsequent plug-in is observed.
-      RunACChg = false;
-      Param::SetInt(Param::PlugDet, 0);
-
-      if (ChgLck) {
-        if (ppUnplugTicks < PP_UNPLUG_CONFIRM_TICKS)
-          ppUnplugTicks++;
-        if (ppUnplugTicks >= PP_UNPLUG_CONFIRM_TICKS) {
-          ppUnplugConfirmed = true;
-          acSessionActive = false;
-          acChargeStateSeen = false;
-          SetPersistentAcSessionState(AC_SESSION_LOCKED_UNPLUGGED);
-        }
-      } else {
-        ppUnplugTicks = 0;
-        ppUnplugConfirmed = false;
-      }
-    }
+  if (ppState == ProximityPilotState::Plugged) {
+    Param::SetInt(Param::PlugDet, 1);
+  } else if (ppState == ProximityPilotState::Unplugged) {
+    RunACChg = false;
+    Param::SetInt(Param::PlugDet, 0);
   }
 
   ///////////////////////////////////////
@@ -424,49 +349,55 @@ static void Ms200Task(void) {
   /*
   If we are in AC charge mode and battV >= setpoint and current is <= the
   termination setpoint, end charge and require an unplug before another AC
-  session. The BMS may also terminate AC charging by commanding 0A.
+  session. BMS permission is enforced separately as a recoverable inhibit.
   */
   if (opmode == MOD_CHARGE && !chargeModeDC) {
-    if (Param::GetInt(Param::udc) >= Param::GetInt(Param::Voltspnt) &&
-        Param::GetInt(Param::idc) <= Param::GetInt(Param::IdcTerm)) {
-      RunACChg = false;
-      ChgLck = true;
-      if (proxPilotConfigured)
-        SetPersistentAcSessionState(AC_SESSION_LOCKED_PLUGGED);
+    bool chargeComplete;
+    if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC) {
+      const auto hvc = M3HvcShunt::ReadMeasurements();
+      const float chargeCurrent = ABS(hvc.currentDeciamps) / 10.0f;
+      chargeComplete = hvc.linkFresh && hvc.currentFresh &&
+                       hvc.LinkVoltage() >= Param::GetFloat(Param::Voltspnt) &&
+                       chargeCurrent <= Param::GetFloat(Param::IdcTerm);
+    } else {
+      chargeComplete =
+          Param::GetInt(Param::udc) >= Param::GetInt(Param::Voltspnt) &&
+          Param::GetInt(Param::idc) <= Param::GetInt(Param::IdcTerm);
     }
-
-    if (selectedBMS->MaxChargeCurrent() == 0) {
-      RunACChg = false;
-      ChgLck = true;
-      if (proxPilotConfigured)
-        SetPersistentAcSessionState(AC_SESSION_LOCKED_PLUGGED);
+    if (chargeComplete) {
+      ChgLck.Complete();
     }
   }
 
   // A completed AC charge remains inhibited while the cable is connected.
-  if (ChgLck)
+  if (ChgLck.IsLocked()) {
     RunACChg = false;
-
-  // END setting of AC and DC charge permissions
-
-  // Check if we want to AC charge via charger
-  bool acChargeRequested =
-      selectedCharger->ControlCharge(RunACChg && !ChgLck, ACrequest);
-
-  // Also latch an AC session that the charger, EVSE, or PP signal ends before
-  // the generic voltage/current termination test catches it. A real unplug
-  // confirms and re-arms the latch separately; it must not bypass the latch.
-  if (acSessionActive && !acChargeRequested && opmode != MOD_RUN) {
-    RunACChg = false;
-    ChgLck = true;
-    if (proxPilotConfigured)
-      SetPersistentAcSessionState(AC_SESSION_LOCKED_PLUGGED);
+    acChargeTimer.Cancel();
   }
 
-  if (!ChgLck && acChargeRequested && (opmode != MOD_RUN)) {
-    acSessionActive = true;
-    if (proxPilotConfigured)
-      SetPersistentAcSessionState(AC_SESSION_ACTIVE);
+  // Apply permission to both inputs: some chargers use ACrequest instead of
+  // RunCh. A zero BMS limit must inhibit startup as well as an active charge.
+  RunACChg = ChgLck.Permit(RunACChg, selectedBMS->MaxChargeCurrent());
+  bool acChargeAllowed = RunACChg && opmode != MOD_RUN && !chargeModeDC;
+  bool acChargeRequested = selectedCharger->ControlCharge(
+      acChargeAllowed, ACrequest && acChargeAllowed);
+
+  if (ChgSet == 2) {
+    acChargeTimer.Task200Ms(
+        opmode == MOD_CHARGE && acChargeAllowed && acChargeRequested &&
+        ACrequest &&
+        (!proxPilotConfigured || ppState == ProximityPilotState::Plugged) &&
+        selectedCharger->ChargingAvailable());
+    if (!acChargeTimer.Active()) {
+      RunACChg = false;
+      acChargeAllowed = false;
+      selectedCharger->ControlCharge(false, false);
+    }
+  }
+  Param::SetInt(Param::ChgT, acChargeTimer.MinutesRemaining());
+
+  ChgLck.ObserveRequest(acChargeAllowed && acChargeRequested);
+  if (acChargeAllowed && acChargeRequested) {
     chargeMode = true; // AC charge mode
     Param::SetInt(Param::chgtyp, AC);
   } else if (!chargeModeDC) {
@@ -476,13 +407,10 @@ static void Ms200Task(void) {
   // end check
 
   if (opmode == MOD_RUN) {
-    // Preserve the legacy reset for installations without proximity pilot.
-    // With PP configured, only a confirmed physical unplug clears ChgLck.
+    // Preserve the legacy reset only for installations without local or CAN
+    // proximity pilot. Otherwise require a confirmed unplug/reconnect.
     if (!proxPilotConfigured) {
-      ChgLck = false;
-      acSessionActive = false;
-      acChargeStateSeen = false;
-      SetPersistentAcSessionState(AC_SESSION_IDLE);
+      ChgLck.Restore(AcChargeSession::Idle, false);
     }
 
     // Brake Vac Sensor
@@ -516,6 +444,9 @@ static void Ms200Task(void) {
     // IOMatrix::GetPinOut(IOMatrix::BRAKEVACPUMP)->Clear();
   }
 
+  SetPersistentAcSessionState(proxPilotConfigured ? ChgLck.GetState()
+                                                : AcChargeSession::Idle);
+  maintainer12V.Task200Ms(opmode);
   preheater.Task200Ms(opmode, hours, minutes);
 }
 
@@ -569,6 +500,9 @@ static void Ms100Task(void) {
   DigIo::led_out.Toggle();
   iwdg_reset();
   utils::MeasurementWatchdogTask100Ms();
+  const int shuntType = Param::GetInt(Param::ShuntType);
+  if (shuntType == ShuntTeslaHVC)
+    M3HvcShunt::Tick100Ms();
   float cpuLoad = scheduler->GetCpuLoad() / 10.0f;
   Param::SetFloat(Param::cpuload, cpuLoad);
   Param::SetInt(Param::lasterr, ErrorMessage::GetLastError());
@@ -576,8 +510,7 @@ static void Ms100Task(void) {
   utils::SelectDirection(selectedVehicle, selectedShifter);
   CheckIsaSocReset();
 
-  if (Param::GetInt(Param::ShuntType) != 0) // Do not do any SOC calcs
-  {
+  if (shuntType != 0 && shuntType != ShuntTeslaHVC) {
     utils::CalcSOC();
   }
 
@@ -803,11 +736,18 @@ static void Ms10Task(void) {
 
   int16_t previousSpeed = Param::GetInt(Param::speed);
   int16_t speed = 0;
-  float torquePercent;
+  float torquePercent = 0;
   int opmode = Param::GetInt(Param::opmode);
   int stt = STAT_NONE;
   int requestedDirection = Param::GetInt(Param::dir);
   int rollingDirection = 0;
+
+  const bool usingHvc = Param::GetInt(Param::ShuntType) == ShuntTeslaHVC;
+  const auto hvc = usingHvc ? M3HvcShunt::ReadMeasurements()
+                            : M3HvcShunt::Measurements{};
+  const float hvcPackMinimum = usingHvc ? Param::GetFloat(Param::udcmin) : 0;
+  if (usingHvc)
+    M3HvcShunt::PublishMeasurements(hvc, hvcPackMinimum);
 
   ErrorMessage::SetTime(rtc_get_counter_val());
 
@@ -815,9 +755,14 @@ static void Ms10Task(void) {
 
   if (Param::GetInt(Param::opmode) == MOD_RUN) //!!!THROTTLE CODE HERE//
   {
-    torquePercent = utils::ProcessThrottle(
-        ABS(previousSpeed)); // run the throttle reading and checks and then
-                             // generate Potnom
+    if (usingHvc && (!hvc.linkFresh || !hvc.currentFresh)) {
+      // Stale HVC measurements cannot enforce drive or regen limits.
+      utils::displayThrottle();
+      Throttle::RampThrottle(0);
+      Param::SetFloat(Param::potnom, 0);
+    } else {
+      torquePercent = utils::ProcessThrottle(ABS(previousSpeed));
+    }
 
     // When requesting regen we need to be careful. If the car is not rolling
     // in the same direction as the selected gear, we will actually accelerate!
@@ -838,12 +783,16 @@ static void Ms10Task(void) {
       }
     }
 
+    if (selectedBMS == &BMSTeslaHVC) {
+      torquePercent = BMSTeslaHVC.LimitDischargeTorque(
+          torquePercent, Param::GetFloat(Param::idc), utils::IdcFresh());
+    }
+
     torquePercent *= requestedDirection; // torque requests invert when reverse
                                          // direction is selected
 
     selectedInverter->Task10Ms();
   } else {
-    torquePercent = 0;
     utils::displayThrottle(); // just displays pot and pot2 when not in run mode
                               // to allow throttle cal
   }
@@ -887,19 +836,26 @@ static void Ms10Task(void) {
   //////////////////////////////////////////////////
   //            MODE CONTROL SECTION              //
   //////////////////////////////////////////////////
-  float udc = utils::ProcessUdc(speed);
+  const float udc = utils::ProcessUdc(speed, !usingHvc || hvc.linkFresh);
+  const float udcLimit = Param::GetFloat(Param::udclim);
+  const bool prechargeVoltageReady =
+      usingHvc ? rlyDly == 0 && hvc.PrechargeReady(hvcPackMinimum, udcLimit)
+               : udc >= Param::GetFloat(Param::udcsw);
   stt |= Param::GetInt(Param::pot) <= Param::GetInt(Param::potmin)
              ? STAT_NONE
              : STAT_POTPRESSED;
-  stt |= udc >= Param::GetFloat(Param::udcsw) ? STAT_NONE : STAT_UDCBELOWUDCSW;
-  stt |= udc < Param::GetFloat(Param::udclim) ? STAT_NONE : STAT_UDCLIM;
+  stt |= prechargeVoltageReady ? STAT_NONE : STAT_UDCBELOWUDCSW;
+  stt |= udc < udcLimit ? STAT_NONE : STAT_UDCLIM;
   Param::SetInt(Param::status, stt);
 
   bool prechargeRequestActive =
-      (StartSig || chargeMode || preheater.GetRunPreHeat()) &&
+      (StartSig || chargeMode || preheater.GetRunPreHeat() ||
+       maintainer12V.GetRunMaintainer()) &&
       (!initbyStart || selectedVehicle->Ready()) &&
       (!initbyCharge || chargeMode) &&
-      (!preheater.GetInitByPreHeat() || preheater.GetRunPreHeat());
+      (!preheater.GetInitByPreHeat() || preheater.GetRunPreHeat()) &&
+      (!maintainer12V.GetInitByMaintainer() ||
+       maintainer12V.GetRunMaintainer());
   bool prechargeValid =
       (prechargeMinTime == 0) &&
       (stt & (STAT_POTPRESSED | STAT_UDCBELOWUDCSW | STAT_UDCLIM)) == 0;
@@ -909,6 +865,7 @@ static void Ms10Task(void) {
     initbyStart = false;
     initbyCharge = false;
     preheater.SetInitByPreHeat(false);
+    maintainer12V.SetInitByMaintainer(false);
 
     DigIo::inv_out.Clear();                              // inverter power off
     IOMatrix::GetPinOut(IOMatrix::COOLANTPUMP)->Clear(); // Coolant pump off if
@@ -963,10 +920,16 @@ static void Ms10Task(void) {
       vehicleStartTime = rtc_get_counter_val();
       preheater.SetInitByPreHeat(true);
     }
+    if (maintainer12V.GetRunMaintainer()) {
+      opmode = MOD_PRECHARGE;
+      rlyDly = 25;
+      vehicleStartTime = rtc_get_counter_val();
+      maintainer12V.SetInitByMaintainer(true);
+    }
     Param::SetInt(Param::opmode, opmode);
     break;
 
-  case MOD_PRECHARGE:
+  case MOD_PRECHARGE: {
     if (!chargeMode) {
       if (selectedInverter != &openInv)
         DigIo::inv_out.Set(); // inverter power on but not if we are in charge
@@ -981,11 +944,16 @@ static void Ms10Task(void) {
       DigIo::inv_out.Set();
     }
     IOMatrix::GetPinOut(IOMatrix::NEGCONTACTOR)->Set();
+    const bool startPrechargeRelay = rlyDly == 1;
     if (rlyDly != 0)
       rlyDly--; // here we are going to pause before energising precharge to
                 // prevent too many contactors pulling amps at the same time
-    if (rlyDly == 0)
+    if (rlyDly == 0) {
       DigIo::prec_out.Set(); // commence precharge
+      // Accept the next voltage pair after commanding the precharge relay.
+      if (usingHvc && startPrechargeRelay)
+        M3HvcShunt::ResetVoltage();
+    }
     if (prechargeMinTime != 0)
       prechargeMinTime--; // 1 second minimum precharge time
     if (!prechargeValid || !prechargeRequestActive) {
@@ -1039,6 +1007,10 @@ static void Ms10Task(void) {
           opmode = MOD_CHARGE;
         } else if (preheater.GetRunPreHeat()) {
           opmode = MOD_PREHEAT;
+        } else if (maintainer12V.GetRunMaintainer()) {
+          opmode = MOD_MAINTAIN;
+          Param::SetInt(Param::maintainWakeups,
+                        Param::GetInt(Param::maintainWakeups) + 1);
         }
         Param::SetInt(Param::TorqDerate, 0); // clear torque derate reason
       } else {
@@ -1052,18 +1024,26 @@ static void Ms10Task(void) {
       opmode = MOD_OFF;
     if (preheater.GetInitByPreHeat() && !preheater.GetRunPreHeat())
       opmode = MOD_OFF;
+    if (maintainer12V.GetInitByMaintainer() &&
+        !maintainer12V.GetRunMaintainer())
+      opmode = MOD_OFF;
 
-    if (udc < (Param::GetInt(Param::udcsw)) &&
+    const bool prechargeVoltageFailed =
+        usingHvc ? !prechargeVoltageReady : udc < Param::GetInt(Param::udcsw);
+    if (prechargeVoltageFailed &&
         rtc_get_counter_val() > (vehicleStartTime + PRECHARGE_TIMEOUT)) {
       ClearPrechargeFailLoads();
       DigIo::dcsw_out.Clear();
       DigIo::prec_out.Clear();
       prechargeFailNegDelay = PRECHARGE_FAIL_NEG_DELAY;
       ErrorMessage::Post(ERR_PRECHARGE);
+      if (maintainer12V.GetInitByMaintainer())
+        maintainer12V.CancelMaintainer();
       opmode = MOD_PCHFAIL;
     }
     Param::SetInt(Param::opmode, opmode);
     break;
+  }
 
   case MOD_PCHFAIL: {
     StartSig = false;
@@ -1085,7 +1065,8 @@ static void Ms10Task(void) {
     bool prechargeFailRequestReleased =
         (initbyCharge && !chargeMode) ||
         (initbyStart && !selectedVehicle->Ready()) ||
-        (preheater.GetInitByPreHeat() && !preheater.GetRunPreHeat());
+        (preheater.GetInitByPreHeat() && !preheater.GetRunPreHeat()) ||
+        maintainer12V.GetInitByMaintainer();
 
     if (prechargeFailNegDelay == 0 && prechargeFailRequestReleased)
       opmode = MOD_OFF;
@@ -1111,6 +1092,14 @@ static void Ms10Task(void) {
       rlyDly = 300; // Recharge sequence timer for delayed shutdown
     }
     Param::SetInt(Param::opmode, opmode);
+    break;
+
+  case MOD_MAINTAIN:
+    if (selectedVehicle->Start() && selectedVehicle->Ready())
+      maintainer12V.CancelMaintainer();
+    maintainer12V.Ms10Task();
+    if (!maintainer12V.GetRunMaintainer())
+      rlyDly = 300;
     break;
 
   case MOD_PREHEAT:
@@ -1318,6 +1307,9 @@ static void UpdateBMS() {
   case BMSModes::BMSRenaultKangoo33BMS:
     selectedBMS = &BMSRenaultKangoo33;
     break;
+  case BMSModes::BMSModeTeslaHVC:
+    selectedBMS = &BMSTeslaHVC;
+    break;
   default:
     // Default to no BMS
     selectedBMS = &BMSnone;
@@ -1416,6 +1408,8 @@ static void SetCanFilters() {
     SBOX::RegisterCanMessages(shunt_can); // select bmw sbox
   if (Param::GetInt(Param::ShuntType) == 3)
     VWBOX::RegisterCanMessages(shunt_can); // select vw sbox
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC)
+    M3HvcShunt::RegisterCanMessages(shunt_can);
 
   canInterface[1]->RegisterUserMessage(0x601); // CanSDO
   canInterface[0]->RegisterUserMessage(0x601); // CanSDO
@@ -1442,15 +1436,21 @@ void Param::Change(Param::PARAM_NUM paramNum) {
   case Param::BMS_Mode:
     UpdateBMS();
     break;
+  case Param::BMSCan:
+    UpdateBMS();
+    break;
   case Param::DCdc_Type:
     UpdateDCDC();
     break;
   case Param::GearLvr:
     UpdateShifter();
     break;
+  case Param::ShuntType:
+  case Param::ShuntCan:
+    M3HvcShunt::Reset();
+    [[fallthrough]];
   case Param::InverterCan:
   case Param::VehicleCan:
-  case Param::ShuntCan:
   case Param::LimCan:
   case Param::ChargerCan:
     canInterface[0]->ClearUserMessages();
@@ -1523,25 +1523,18 @@ void Param::Change(Param::PARAM_NUM paramNum) {
     minutes = Param::GetInt(Param::Set_Min);
     hours = Param::GetInt(Param::Set_Hour);
     days = Param::GetInt(Param::Set_Day);
-    ChgHrs_tmp = GetInt(Param::Chg_Hrs);
-    ChgMins_tmp = GetInt(Param::Chg_Min);
-    ChgDur_tmp = GetInt(Param::Chg_Dur);
   }
   ChgSet = Param::GetInt(Param::Chgctrl); // 0=enable,1=disable,2=timer.
-  ChgTicks =
-      (GetInt(Param::Chg_Dur) *
-       300); // number of 200ms ticks that equates to charge timer in minutes
+  acChargeTimer.Configure(ChgSet == 2, GetInt(Param::Chg_Hrs),
+                          GetInt(Param::Chg_Min), GetInt(Param::Chg_Dur));
   IOMatrix::AssignFromParams();
   IOMatrix::AssignFromParamsAnalogue();
 
+  maintainer12V.ParamsChange();
   preheater.ParamsChange();
 }
 
-static bool CanCallback(
-    uint32_t id, uint32_t data[2],
-    uint8_t dlc) // This is where we go when a defined CAN message is received.
-{
-  dlc = dlc;
+static bool CanCallback(uint32_t id, uint32_t data[2]) {
   switch (id) {
   case 0x7DF:
     canOBD2.DecodeCAN(id, data);
@@ -1566,6 +1559,19 @@ static bool CanCallback(
     break;
   }
   return false;
+}
+
+template <can_devices Bus>
+static bool CanCallbackOnBus(uint32_t id, uint32_t data[2], uint8_t dlc) {
+  if (Param::GetInt(Param::BMS_Mode) == BMSModeTeslaHVC &&
+      Param::GetInt(Param::BMSCan) == Bus) {
+    BMSTeslaHVC.Receive(id, reinterpret_cast<const uint8_t *>(data), dlc);
+  }
+  if (Param::GetInt(Param::ShuntType) == ShuntTeslaHVC &&
+      Param::GetInt(Param::ShuntCan) == Bus) {
+    M3HvcShunt::Receive(id, reinterpret_cast<const uint8_t *>(data), dlc);
+  }
+  return CanCallback(id, data);
 }
 
 static void ConfigureVariantIO() {
@@ -1640,7 +1646,8 @@ int main(void) {
   //   FunctionPointerCallback canCb(CanCallback, SetCanFilters);
   Stm32Can c(CAN1, CanHardware::Baud500);
   Stm32Can c2(CAN2, CanHardware::Baud500, true);
-  FunctionPointerCallback cb(CanCallback, SetCanFilters);
+  FunctionPointerCallback cb(CanCallbackOnBus<CAN_DEV1>, SetCanFilters);
+  FunctionPointerCallback cb2(CanCallbackOnBus<CAN_DEV2>, SetCanFilters);
   Stm32Can *CanMapDev = &c;
   if (Param::GetInt(Param::CanMapCan) == 0) {
     CanMapDev = &c;
@@ -1656,7 +1663,7 @@ int main(void) {
   canInterface[0] = &c;
   canInterface[1] = &c2;
   c.AddCallback(&cb);
-  c2.AddCallback(&cb);
+  c2.AddCallback(&cb2);
   TerminalCommands::SetCanMap(&cm);
   SdoCommands::SetCanMap(&cm);
   canMap = &cm;

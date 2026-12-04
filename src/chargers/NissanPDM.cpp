@@ -75,6 +75,7 @@ QC CAN----------------------PDM EV CAN
 */
 
 void NissanPDM::SetCanInterface(CanHardware *c) {
+  proximityPilot.Reset();
   NissLeafMng::SetCanInterface(c); // set Leaf VCM messages on same bus as PDM
   can = c;
   can->RegisterUserMessage(0x679); // Leaf obc msg
@@ -117,7 +118,12 @@ void NissanPDM::DecodeCAN(int id, uint32_t data[2]) {
       PPStat = false; // plug not inserted
 
     Param::SetInt(Param::PlugDet, PPStat);
+    proximityPilot.Update(PPStat);
   }
+}
+
+bool NissanPDM::ChargingAvailable() {
+  return (OBCVoltStat == 0x1 || OBCVoltStat == 0x2) && OBCAvailPwr != 0;
 }
 
 bool NissanPDM::ControlCharge(bool RunCh,
